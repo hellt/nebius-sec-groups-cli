@@ -9,8 +9,9 @@ Uses the Nebius internal private API through the authenticated `npc` CLI
 (JSON output), so no separate credentials or code generation are needed.
 
 Usage:
-    uv run effective-security-groups.py <VM_NAME> [INTERFACE]
-    uv run effective-security-groups.py <VM_NAME> [INTERFACE] --rules
+    uv run sg.py --vm <VM_NAME> [--interface eth0]
+    uv run sg.py --vm <VM_NAME> --no-rules   # skip the rules table
+    uv run sg.py                             # pick the VM interactively
 """
 # /// script
 # requires-python = ">=3.11"
@@ -22,15 +23,22 @@ Usage:
 # ///
 
 import json
+import os
+import select
 import subprocess
 import sys
+import termios
+import tty
 from pathlib import Path
 from typing import Optional
 
 import typer
 import yaml
-from rich.console import Console
+from rich.console import Console, Group
+from rich.live import Live
+from rich.prompt import Prompt
 from rich.table import Table
+from rich.text import Text
 
 NPC_CONFIG = Path.home() / ".config" / "newbius" / "config.yaml"
 
@@ -71,6 +79,111 @@ def profile_parent_id(profile: str) -> Optional[str]:
         return None
 
 
+def list_vm_names(profile: str, project: str) -> list[str]:
+    """Names of all compute instances in the project."""
+    data = npc(profile, "compute", "instance", "list", "--parent-id", project)
+    return [i["metadata"]["name"] for i in data.get("items") or []]
+
+
+def choose_vm(profile: str, project: str) -> str:
+    """Interactively pick a VM from the project's instances."""
+    names = list_vm_names(profile, project)
+    if not names:
+        err_console.print("[red]No compute instances found in the project.[/red]")
+        raise typer.Exit(1)
+    if len(names) == 1:
+        console.print(f"Only one instance in the project, using [bold]{names[0]}[/bold].")
+        return names[0]
+    return select_vm(names)
+
+
+SELECTOR_ROWS = 15  # max VM rows shown at once in the interactive selector
+
+
+def fuzzy_matches(query: str, name: str) -> bool:
+    """True if every character of the query appears in name, in order (fzf-style)."""
+    q, n = query.lower(), name.lower()
+    pos = 0
+    for ch in n:
+        if pos < len(q) and ch == q[pos]:
+            pos += 1
+    return pos == len(q)
+
+
+def _read_key(fd: int) -> str:
+    """Read one keypress, decoding basic escape sequences (arrows)."""
+    key = os.read(fd, 1).decode(errors="ignore")
+    if key == "\x1b" and select.select([fd], [], [], 0.05)[0]:
+        key += os.read(fd, 2).decode(errors="ignore")
+    return key
+
+
+def _render_selector(names: list[str], query: str, selected: int, offset: int) -> Group:
+    """Render the search box and the visible slice of the numbered list."""
+    table = Table.grid(padding=(0, 2))
+    table.add_column(justify="right", style="dim")
+    table.add_column()
+    for pos, name in enumerate(names[offset : offset + SELECTOR_ROWS], start=offset):
+        style = "bold reverse" if pos == selected else ""
+        table.add_row(f"{pos + 1}", Text(name, style=style or None))
+    search = Text.assemble(("Search: ", "bold cyan"), (query, "bold"), ("▏", "bold cyan"))
+    footer = Text(
+        "type to fuzzy-filter · ↑/↓ move · Enter select · Esc/Ctrl-C cancel",
+        style="dim",
+    )
+    return Group(search, table, footer)
+
+
+def select_vm(names: list[str]) -> str:
+    """Interactive fuzzy-search VM selector; returns the chosen name."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        # Not a real terminal (piped/CI): plain numbered prompt.
+        for idx, name in enumerate(names, 1):
+            console.print(f"  [bold cyan]{idx}[/bold cyan]. {name}")
+        choice = Prompt.ask(
+            "Select VM",
+            choices=[str(i) for i in range(1, len(names) + 1)],
+            default="1",
+            show_choices=False,
+        )
+        return names[int(choice) - 1]
+
+    fd = sys.stdin.fileno()
+    old_term = termios.tcgetattr(fd)
+    query, selected, offset = "", 0, 0
+    try:
+        tty.setcbreak(fd)
+        with Live(console=console, transient=True) as live:
+            while True:
+                filtered = [n for n in names if fuzzy_matches(query, n)]
+                selected = min(selected, max(0, len(filtered) - 1))
+                offset = max(0, min(offset, max(0, len(filtered) - SELECTOR_ROWS)))
+                if selected < offset:
+                    offset = selected
+                if selected >= offset + SELECTOR_ROWS:
+                    offset = selected - SELECTOR_ROWS + 1
+                live.update(_render_selector(filtered, query, selected, offset))
+                key = _read_key(fd)
+                if key in ("\r", "\n"):
+                    if filtered:
+                        return filtered[selected]
+                elif key in ("\x03", "\x1b"):  # Ctrl-C / Esc
+                    console.print("[red]Cancelled.[/red]")
+                    raise typer.Exit(1)
+                elif key in ("\x1b[A", "\x10"):  # Up arrow / Ctrl-P
+                    selected = (selected - 1) % max(1, len(filtered))
+                elif key in ("\x1b[B", "\x0e"):  # Down arrow / Ctrl-N
+                    selected = (selected + 1) % max(1, len(filtered))
+                elif key in ("\x7f", "\x08"):  # Backspace
+                    query, selected = query[:-1], 0
+                elif key == "\x15":  # Ctrl-U clears the query
+                    query, selected = "", 0
+                elif len(key) == 1 and key.isprintable():
+                    query, selected = query + key, 0
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_term)
+
+
 def rule_peer(rule: dict, sg_names: dict[str, str]) -> str:
     """Human-readable peer for a rule, from its resolved status side."""
     direction = (rule.get("status") or {}).get("direction", "").lower()
@@ -89,14 +202,20 @@ def rule_peer(rule: dict, sg_names: dict[str, str]) -> str:
 
 @app.command()
 def main(
-    vm: str = typer.Argument(..., help="Compute instance name (as shown in npc)"),
-    interface: str = typer.Argument("eth0", help="Network interface name, e.g. eth0"),
+    vm: Optional[str] = typer.Option(
+        None, "--vm", "-v", help="Compute instance name; if omitted, choose interactively"
+    ),
+    interface: str = typer.Option(
+        "eth0", "--interface", "-i", help="Network interface name, e.g. eth0"
+    ),
     profile: str = typer.Option("tp-rd-beta1", "--profile", "-p", help="npc profile to use"),
     project: Optional[str] = typer.Option(
         None, "--project", help="Parent project ID (defaults to the profile's parent-id)"
     ),
     show_rules: bool = typer.Option(
-        False, "--rules", help="Also list all rules across the SGs, sorted by effective priority"
+        True,
+        "--rules/--no-rules",
+        help="List all rules across the SGs in stateless/stateful tables, sorted by direction and effective priority (default: on)",
     ),
 ):
     project = project or profile_parent_id(profile)
@@ -105,6 +224,8 @@ def main(
             "[red]No --project given and the profile has no parent-id in the npc config.[/red]"
         )
         raise typer.Exit(1)
+
+    vm = vm or choose_vm(profile, project)
 
     instance = npc(
         profile,
@@ -173,6 +294,7 @@ def main(
         title=f"Effective security groups on {vm} / {interface}",
         show_header=False,
     )
+    summary.add_row("Profile", profile)
     summary.add_row("Instance", instance["metadata"]["id"])
     summary.add_row("Interface", iface.get("name"))
     summary.add_row("IP", (iface.get("ip_address") or {}).get("address", "-"))
@@ -214,7 +336,7 @@ def main(
         )
     console.print(table)
 
-    # --- Optional: all rules sorted by effective priority ------------------
+    # --- Optional: rules split into stateless and stateful tables ----------
     if show_rules:
         rows = []
         for sg_id in effective_sgs:
@@ -240,23 +362,32 @@ def main(
                         sg_names[sg_id],
                     )
                 )
-        rows.sort(key=lambda r: (isinstance(r[0], str), r[0]))
-        rules_table = Table(title="Rules across attached groups, by effective priority")
-        for col in (
-            "Eff. prio",
-            "Dir",
-            "Action",
-            "Proto",
-            "Ports",
-            "Peer",
-            "Type",
-            "Rule",
-            "Group",
-        ):
-            rules_table.add_column(col, overflow="fold")
-        for row in rows:
-            rules_table.add_row(*map(str, row))
-        console.print(rules_table)
+
+        def render_rules(title: str, subset: list) -> None:
+            sort_key = lambda r: (
+                0 if r[1] == "ingress" else 1,      # ingress before egress
+                (isinstance(r[0], str), r[0]),        # then effective priority
+            )
+            rules_table = Table(title=title)
+            for col in (
+                "Eff. prio",
+                "Dir",
+                "Action",
+                "Proto",
+                "Ports",
+                "Peer",
+                "Rule",
+                "Group",
+            ):
+                rules_table.add_column(col, overflow="fold")
+            for row in sorted(subset, key=sort_key):
+                rules_table.add_row(*map(str, row[:6] + row[7:]))
+            console.print(rules_table)
+
+        stateless = [r for r in rows if r[6] == "stateless"]
+        stateful = [r for r in rows if r[6] != "stateless"]
+        render_rules("Stateless rules, by direction and priority", stateless)
+        render_rules("Stateful rules, by direction and priority", stateful)
         console.print(
             "Evaluation is ascending effective priority, first match wins, "
             "implicit deny when nothing matches."
