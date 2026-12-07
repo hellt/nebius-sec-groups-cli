@@ -9,7 +9,8 @@ sorted by effective priority.
 
 The single script, `sg.py`, is a self-contained
 [uv](https://docs.astral.sh/uv/) script (inline dependency metadata, no
-venv setup needed). It talks to the Nebius internal private API through the
+venv setup needed). `pyproject.toml` also packages the same module as the
+`vpc-sec-groups` command. It talks to the Nebius internal private API through the
 authenticated `npc` CLI using `--format json`, so it needs no credentials of
 its own — whatever profile `npc` already has configured works.
 
@@ -24,7 +25,8 @@ its own — whatever profile `npc` already has configured works.
    from Rich primitives: a fuzzy search box (keyboard focus starts there)
    with a live-filtered numbered list — type to filter (fzf-style subsequence
    match), `↑`/`↓` to move, `Enter` to select, `Esc`/`Ctrl-C` to cancel;
-   long lists scroll (15 rows at a time). Without a TTY (piped stdin) it
+   long lists scroll (15 rows at a time), with immediate redraws after
+   keypresses. Without a TTY (piped stdin) it
    falls back to a plain numbered prompt, and with a single instance it's
    picked automatically. Otherwise
    `npc compute instance get-by-name --name <VM> --parent-id <project>`
@@ -32,7 +34,8 @@ its own — whatever profile `npc` already has configured works.
 3. **Pick the interface.** The interface given on the command line
    (default `eth0`) is matched by name against
    `status.network_interfaces`. If it's missing, the script prints the
-   available interface names and exits.
+   available interface names and exits. Its subnet ID is resolved to a name
+   with `npc vpc subnet get --id <SUBNET>`.
 4. **Read effective SGs.** The IDs are taken from the interface's
    `status.network_interfaces[].security_groups` — this is the *effective*
    view (status), which includes default/implicit memberships, not just what
@@ -46,7 +49,8 @@ its own — whatever profile `npc` already has configured works.
    source/destination. Those peer IDs are resolved to names with extra
    `security-group get` calls; unresolved IDs are left as-is.
 7. **Render** with [rich](https://github.com/Textualize/rich):
-  - an interface summary table (npc profile, instance ID, IP, subnet, SG count),
+  - an interface summary table (npc profile, instance ID, IP, subnet shown as
+    `name (ID)`, SG count),
    - a table of the effective security groups with their parameters,
    - **all rules across the attached groups, split into two tables** —
      one for stateless and one for stateful rules — each sorted by
@@ -70,9 +74,30 @@ its own — whatever profile `npc` already has configured works.
 - Ingress rules match on their *source* side, egress rules on their
   *destination* side; a side can be another security group (any port/protocol
   of an attached instance) or a set of CIDRs. When a side specifies neither,
-  the script displays `any`.
+  the script displays `any`, highlighted in red to indicate a very permissive
+  peer.
+
+## Installation
+
+Once the package is published to PyPI, users can install it without installing
+`uv` themselves:
+
+```bash
+curl -LsSf https://uvx.sh/vpc-sec-groups/install.sh | sh
+vpc-sec-groups --vm <VM_NAME>
+```
+
+The `uvx.sh` installer installs `uv` automatically if it is missing, then
+installs the command and its Python dependencies. Alternatively, users who
+already have `uv` can run it without installing the command:
+
+```bash
+uvx vpc-sec-groups --vm <VM_NAME>
+```
 
 ## Usage
+
+From a source checkout:
 
 ```bash
 uv run sg.py --vm <VM_NAME> [--interface <INTERFACE>]
@@ -107,15 +132,30 @@ uv run sg.py --vm vm-1 --project project-xxxx
 uv run sg.py --help
 ```
 
+## Publishing
+
+Increment `version` in `pyproject.toml` for each release, then build and
+publish with PyPI credentials configured:
+
+```bash
+uv build
+uv publish
+```
+
+Publishing makes the corresponding `https://uvx.sh/vpc-sec-groups/install.sh`
+installer available; no additional `uvx.sh` configuration is needed.
+
 ## Requirements
 
-- [uv](https://docs.astral.sh/uv/) (runs the script and resolves
-  `typer`, `rich`, and `pyyaml` from the inline script metadata)
+- [uv](https://docs.astral.sh/uv/) when running from a source checkout or
+  publishing; the `uvx.sh` installer handles it automatically for end users.
+  In both cases it resolves `typer`, `rich`, and `pyyaml` and Python ≥ 3.11.
 - The `npc` CLI, authenticated and configured
-  (`~/.config/newbius/config.yaml`), Python ≥ 3.11
+  (`~/.config/newbius/config.yaml`).
 
 ## Files
 
 - `sg.py` — the whole tool
+- `pyproject.toml` — package metadata and the `vpc-sec-groups` entry point
 - `AGENTS.md` — agent rules; requires docs to be updated with every change
 - `README.md` — this file

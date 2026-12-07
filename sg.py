@@ -162,7 +162,7 @@ def select_vm(names: list[str]) -> str:
                     offset = selected
                 if selected >= offset + SELECTOR_ROWS:
                     offset = selected - SELECTOR_ROWS + 1
-                live.update(_render_selector(filtered, query, selected, offset))
+                live.update(_render_selector(filtered, query, selected, offset), refresh=True)
                 key = _read_key(fd)
                 if key in ("\r", "\n"):
                     if filtered:
@@ -290,6 +290,12 @@ def main(
                         sg_names[peer] = peer
 
     # --- Interface summary -------------------------------------------------
+    subnet_id = iface.get("subnet_id")
+    subnet_label = "-"
+    if subnet_id:
+        subnet = npc(profile, "vpc", "subnet", "get", "--id", subnet_id)
+        subnet_label = f"{subnet['metadata']['name']} ({subnet_id})"
+
     summary = Table(
         title=f"Effective security groups on {vm} / {interface}",
         show_header=False,
@@ -298,7 +304,7 @@ def main(
     summary.add_row("Instance", instance["metadata"]["id"])
     summary.add_row("Interface", iface.get("name"))
     summary.add_row("IP", (iface.get("ip_address") or {}).get("address", "-"))
-    summary.add_row("Subnet", iface.get("subnet_id", "-"))
+    summary.add_row("Subnet", subnet_label)
     summary.add_row("Security groups (effective)", str(len(effective_sgs)))
     console.print(summary)
 
@@ -381,7 +387,8 @@ def main(
             ):
                 rules_table.add_column(col, overflow="fold")
             for row in sorted(subset, key=sort_key):
-                rules_table.add_row(*map(str, row[:6] + row[7:]))
+                peer = Text("any", style="red") if row[5] == "any" else str(row[5])
+                rules_table.add_row(*map(str, row[:5]), peer, *map(str, row[7:]))
             console.print(rules_table)
 
         stateless = [r for r in rows if r[6] == "stateless"]
