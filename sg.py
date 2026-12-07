@@ -5,12 +5,14 @@ Resolves a compute instance by name, reads the *effective* (status) security
 group memberships of the requested interface — including implicit default
 memberships — and renders them with their parameters in a rich table.
 
-Uses the Nebius internal private API through the authenticated `npc` CLI
-(JSON output), so no separate credentials or code generation are needed.
+Uses the Nebius internal private API through the authenticated `npc` or
+`nebius` CLI (JSON output), so no separate credentials or code generation are
+needed.
 
 Usage:
     uv run sg.py --vm <VM_NAME> [--interface eth0]
     uv run sg.py --vm <VM_NAME> --no-rules   # skip the rules table
+    uv run sg.py --cli nebius --vm <VM_NAME>  # select the Nebius CLI
     uv run sg.py                             # pick the VM interactively
 """
 # /// script
@@ -30,7 +32,8 @@ import sys
 import termios
 import tty
 from pathlib import Path
-from typing import Optional
+from shutil import which
+from typing import Literal, Optional
 
 import typer
 import yaml
@@ -40,19 +43,32 @@ from rich.prompt import Prompt
 from rich.table import Table
 from rich.text import Text
 
-NPC_CONFIG = Path.home() / ".config" / "newbius" / "config.yaml"
+CLI_CONFIG = Path.home() / ".config" / "newbius" / "config.yaml"
 
 app = typer.Typer(add_completion=False, rich_markup_mode="rich")
 console = Console()
 err_console = Console(stderr=True)
 
 
-def npc(profile: str, *args: str) -> dict:
-    """Run an npc command and return its parsed JSON output."""
-    cmd = ["npc", "--profile", profile, *args, "--format", "json"]
+def resolve_cli(cli: Optional[str]) -> str:
+    """Return the requested CLI, or auto-detect npc before nebius."""
+    candidates = [cli] if cli else ["npc", "nebius"]
+    for candidate in candidates:
+        if which(candidate):
+            return candidate
+    if cli:
+        err_console.print(f"[red]{cli} CLI not found in PATH.[/red]")
+    else:
+        err_console.print("[red]Neither npc nor nebius CLI found in PATH.[/red]")
+    raise typer.Exit(1)
+
+
+def nebius_cli(cli: str, profile: str, *args: str) -> dict:
+    """Run the selected Nebius CLI and return its parsed JSON output."""
+    cmd = [cli, "--profile", profile, *args, "--format", "json"]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
-        err_console.print(f"[red]npc failed:[/red] {' '.join(args)}")
+        err_console.print(f"[red]{cli} failed:[/red] {' '.join(args)}")
         err_console.print(proc.stderr.strip() or proc.stdout.strip())
         raise typer.Exit(1)
     out = proc.stdout.strip()
@@ -66,28 +82,28 @@ def npc(profile: str, *args: str) -> dict:
                 return json.loads(out[start:])
             except json.JSONDecodeError:
                 pass
-        err_console.print("[red]Could not parse npc JSON output.[/red]")
+        err_console.print(f"[red]Could not parse {cli} JSON output.[/red]")
         raise typer.Exit(1)
 
 
 def profile_parent_id(profile: str) -> Optional[str]:
-    """Parent (project) recorded for the profile in the npc config, if any."""
+    """Parent (project) recorded for the profile in the CLI config, if any."""
     try:
-        config = yaml.safe_load(NPC_CONFIG.read_text())
+        config = yaml.safe_load(CLI_CONFIG.read_text())
         return (config.get("profiles") or {}).get(profile, {}).get("parent-id")
     except (OSError, yaml.YAMLError):
         return None
 
 
-def list_vm_names(profile: str, project: str) -> list[str]:
+def list_vm_names(cli: str, profile: str, project: str) -> list[str]:
     """Names of all compute instances in the project."""
-    data = npc(profile, "compute", "instance", "list", "--parent-id", project)
+    data = nebius_cli(cli, profile, "compute", "instance", "list", "--parent-id", project)
     return [i["metadata"]["name"] for i in data.get("items") or []]
 
 
-def choose_vm(profile: str, project: str) -> str:
+def choose_vm(cli: str, profile: str, project: str) -> str:
     """Interactively pick a VM from the project's instances."""
-    names = list_vm_names(profile, project)
+    names = list_vm_names(cli, profile, project)
     if not names:
         err_console.print("[red]No compute instances found in the project.[/red]")
         raise typer.Exit(1)
@@ -208,7 +224,10 @@ def main(
     interface: str = typer.Option(
         "eth0", "--interface", "-i", help="Network interface name, e.g. eth0"
     ),
-    profile: str = typer.Option("tp-rd-beta1", "--profile", "-p", help="npc profile to use"),
+    profile: str = typer.Option("tp-rd-beta1", "--profile", "-p", help="CLI profile to use"),
+    cli: Optional[Literal["npc", "nebius"]] = typer.Option(
+        None, "--cli", help="CLI to use (default: auto-detect npc, then nebius)"
+    ),
     project: Optional[str] = typer.Option(
         None, "--project", help="Parent project ID (defaults to the profile's parent-id)"
     ),
@@ -218,16 +237,18 @@ def main(
         help="List all rules across the SGs in stateless/stateful tables, sorted by direction and effective priority (default: on)",
     ),
 ):
+    cli = resolve_cli(cli)
     project = project or profile_parent_id(profile)
     if not project:
         err_console.print(
-            "[red]No --project given and the profile has no parent-id in the npc config.[/red]"
+            "[red]No --project given and the profile has no parent-id in the CLI config.[/red]"
         )
         raise typer.Exit(1)
 
-    vm = vm or choose_vm(profile, project)
+    vm = vm or choose_vm(cli, profile, project)
 
-    instance = npc(
+    instance = nebius_cli(
+        cli,
         profile,
         "compute",
         "instance",
@@ -258,9 +279,12 @@ def main(
     sg_params: dict[str, dict] = {}
     sg_rules: dict[str, list] = {}
     for sg_id in effective_sgs:
-        sg_params[sg_id] = npc(profile, "vpc", "security-group", "get", "--id", sg_id)
+        sg_params[sg_id] = nebius_cli(
+            cli, profile, "vpc", "security-group", "get", "--id", sg_id
+        )
         sg_rules[sg_id] = (
-            npc(
+            nebius_cli(
+                cli,
                 profile,
                 "vpc",
                 "security-rule",
@@ -283,18 +307,22 @@ def main(
                 peer = side.get("security_group_id")
                 if peer and peer not in sg_names:
                     try:
-                        sg_names[peer] = npc(
-                            profile, "vpc", "security-group", "get", "--id", peer
+                        sg_names[peer] = nebius_cli(
+                            cli, profile, "vpc", "security-group", "get", "--id", peer
                         )["metadata"]["name"]
                     except typer.Exit:
                         sg_names[peer] = peer
 
     # --- Interface summary -------------------------------------------------
     subnet_id = iface.get("subnet_id")
-    subnet_label = "-"
+    subnet_label = network_label = "-"
     if subnet_id:
-        subnet = npc(profile, "vpc", "subnet", "get", "--id", subnet_id)
+        subnet = nebius_cli(cli, profile, "vpc", "subnet", "get", "--id", subnet_id)
         subnet_label = f"{subnet['metadata']['name']} ({subnet_id})"
+        network_id = (subnet.get("spec") or {}).get("network_id")
+        if network_id:
+            network = nebius_cli(cli, profile, "vpc", "network", "get", "--id", network_id)
+            network_label = f"{network['metadata']['name']} ({network_id})"
 
     summary = Table(
         title=f"Effective security groups on {vm} / {interface}",
@@ -305,6 +333,7 @@ def main(
     summary.add_row("Interface", iface.get("name"))
     summary.add_row("IP", (iface.get("ip_address") or {}).get("address", "-"))
     summary.add_row("Subnet", subnet_label)
+    summary.add_row("Network", network_label)
     summary.add_row("Security groups (effective)", str(len(effective_sgs)))
     console.print(summary)
 
@@ -370,6 +399,9 @@ def main(
                 )
 
         def render_rules(title: str, subset: list) -> None:
+            if not subset:
+                console.print(f"No {title.split()[0]} rules")
+                return
             sort_key = lambda r: (
                 0 if r[1] == "ingress" else 1,      # ingress before egress
                 (isinstance(r[0], str), r[0]),        # then effective priority
